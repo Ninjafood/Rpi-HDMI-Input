@@ -1,0 +1,15 @@
+[Unit]
+Description=Auto-open a live view of the HDMI-to-CSI input
+# Deliberately NOT bound to graphical-session.target: some Raspberry Pi OS
+# sessions (labwc in particular) never activate it, so a unit wanted by it
+# would silently never start. The watcher waits for a usable display itself.
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hdmi-csi-watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

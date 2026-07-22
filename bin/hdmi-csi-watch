@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Watch the TC358743 bridge and show a live window whenever HDMI is plugged in.
+#
+# Polls for a valid HDMI signal. On plug: configures the pipeline via
+# hdmi-csi-setup, then opens a viewer window. On unplug: closes it.
+#
+# Runs under `systemd --user` so it inherits the session's display environment.
+
+set -u
+. /usr/local/lib/hdmi-csi-common.sh
+
+POLL=2            # seconds between checks when healthy
+BACKOFF=10        # seconds between checks after repeated failures
+GRACE=3           # seconds to wait for the viewer to exit before SIGKILL
+MISS_LIMIT=2      # consecutive signal-less polls before declaring an unplug
+MIN_LIFETIME=10   # a viewer exiting sooner than this counts as a crash, not a close
+SETUP=/usr/local/bin/hdmi-csi-setup
+
+VIEWER_PID=""
+VIEWER_START=0
+LATCHED=0         # set when the user closes the window; cleared on unplug
+FAILS=0
+MISSES=0
+
+log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*"; }
+
+# kill -0 succeeds on a not-yet-reaped zombie, so read the process state
+# directly. Field 3 of /proc/PID/stat, skipping comm (it can contain spaces
+# and parentheses).
+viewer_alive() {
+    [ -n "$VIEWER_PID" ] || return 1
+    local st
+    st=$(sed 's/.*) //' "/proc/$VIEWER_PID/stat" 2>/dev/null | cut -d' ' -f1)
+    [ -n "$st" ] && [ "$st" != "Z" ]
+}
+
+stop_viewer() {
+    [ -n "$VIEWER_PID" ] || return 0
+    if kill -0 "$VIEWER_PID" 2>/dev/null; then
+        kill -TERM "$VIEWER_PID" 2>/dev/null
+        local i=0
+        while [ "$i" -lt "$GRACE" ] && kill -0 "$VIEWER_PID" 2>/dev/null; do
+            sleep 1; i=$((i + 1))
+        done
+        kill -0 "$VIEWER_PID" 2>/dev/null && kill -KILL "$VIEWER_PID" 2>/dev/null
+    fi
+    wait "$VIEWER_PID" 2>/dev/null
+    VIEWER_PID=""
+}
+
+on_exit() { stop_viewer; log "watcher stopped"; exit 0; }
+trap on_exit TERM INT
+
+# Is there a graphical session to open a window on?
+#
+# This matters because lingering is enabled: the user manager - and therefore
+# this service - starts at BOOT, potentially before the compositor exists.
+# Launching a viewer then would fail, and without this gate that failure would
+# be misread as "the user closed the window".
+display_ready() {
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] \
+       && [ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+        VOUT=gles2          # native Wayland EGL; cheapest correct output here
+        return 0
+    fi
+    if [ -n "${DISPLAY:-}" ] && command -v xset >/dev/null 2>&1 \
+       && xset q >/dev/null 2>&1; then
+        VOUT=xcb_xv         # XVideo overlay on X11
+        return 0
+    fi
+    return 1
+}
+
+start_viewer() {
+    local out node fmt chroma
+    out=$("$SETUP" 2>&1) || { log "setup failed: $(echo "$out" | tail -1)"; return 1; }
+
+    node=$(echo "$out" | awk '/^capture:/{print $2}')
+    fmt=$(echo "$out"  | awk '/^capture:/{gsub(/[()]/,"",$4); print $4}')
+    [ -n "$node" ] && [ -e "$node" ] || { log "setup gave no usable node"; return 1; }
+
+    case "$fmt" in
+        UYVY) chroma=UYVY ;;
+        YUYV) chroma=YUYV ;;
+        *) log "unhandled pixelformat $fmt (viewer needs UYVY)"; return 1 ;;
+    esac
+
+    log "signal ${SIG_W}x${SIG_H}@${SIG_FPS} on $node ($fmt) - opening viewer"
+    # An EXPLICIT --vout is essential. VLC's auto-selected output does a broken
+    # YUV->RGB conversion on labwc and renders green and magenta; naming a vout
+    # avoids that path entirely.
+    # --live-caching=0 removes VLC's 300ms default input buffer.
+    # --play-and-exit makes closing the window quit, which the latch detects.
+    vlc --intf qt --no-audio --play-and-exit \
+        --live-caching=0 --no-video-title-show --no-qt-privacy-ask \
+        --vout="$VOUT" --meta-title "HDMI Input (${SIG_W}x${SIG_H})" \
+        "v4l2://${node}:chroma=${chroma}:width=${SIG_W}:height=${SIG_H}" \
+        >/dev/null 2>&1 &
+    VIEWER_PID=$!
+    VIEWER_START=$(date +%s)
+    return 0
+}
+
+log "watcher started (poll ${POLL}s)"
+
+while :; do
+    interval=$POLL
+
+    if ! find_bridge; then
+        [ "$FAILS" -eq 0 ] && log "bridge not found - check the ribbon cable"
+        FAILS=$((FAILS + 1)); interval=$BACKOFF
+        stop_viewer
+    elif bridge_signal; then
+        # Valid DV timings = a source is connected and sending video.
+        #
+        # NOTE: do NOT use power_present here. On this board it latches at 1 and
+        # never drops when the cable is pulled, so it cannot detect an unplug.
+        MISSES=0
+        if [ -n "$VIEWER_PID" ] && ! viewer_alive; then
+            wait "$VIEWER_PID" 2>/dev/null
+            local_now=$(date +%s)
+            lifetime=$(( local_now - VIEWER_START ))
+            VIEWER_PID=""
+            if [ "$lifetime" -lt "$MIN_LIFETIME" ]; then
+                # Died immediately - a launch failure, not a deliberate close.
+                # Latching here would wedge the viewer shut until a replug.
+                FAILS=$((FAILS + 1))
+                log "viewer exited after ${lifetime}s - treating as a launch failure"
+                [ "$FAILS" -ge 3 ] && interval=$BACKOFF
+            else
+                LATCHED=1
+                log "viewer closed - staying closed until you replug"
+            fi
+        fi
+        if [ -z "$VIEWER_PID" ] && [ "$LATCHED" -eq 0 ]; then
+            if ! display_ready; then
+                [ "$FAILS" -eq 0 ] && log "waiting for a graphical session..."
+                FAILS=$((FAILS + 1)); interval=$BACKOFF
+            elif start_viewer; then
+                FAILS=0
+            else
+                FAILS=$((FAILS + 1))
+                [ "$FAILS" -ge 3 ] && interval=$BACKOFF
+            fi
+        elif [ -n "$VIEWER_PID" ]; then
+            FAILS=0
+        fi
+    else
+        # No valid timings. Debounce: a single failed read can happen while the
+        # capture node is being opened or released.
+        MISSES=$((MISSES + 1))
+        if [ "$MISSES" -ge "$MISS_LIMIT" ]; then
+            if [ -n "$VIEWER_PID" ]; then
+                log "HDMI disconnected - closing viewer"
+                stop_viewer
+            fi
+            LATCHED=0
+            FAILS=0
+        fi
+    fi
+
+    sleep "$interval"
+done

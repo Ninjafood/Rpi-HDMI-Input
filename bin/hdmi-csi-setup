@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Configure the TC358743 HDMI-to-CSI bridge for capture.
+#
+# Handles both capture back ends:
+#   rp1-cfe (Pi 5)  - media-controller graph, links and pad formats set explicitly
+#   unicam  (Pi 4 and older, Zero family) - driver configures itself from the
+#                     subdev, so only timings and the node format are set
+#
+# Usage: hdmi-csi-setup [-q]      (-q = quiet, print only the capture node)
+
+set -u
+EDID_FILE=/usr/local/share/tc358743-edid.txt
+QUIET=0
+[ "${1:-}" = "-q" ] && QUIET=1
+log() { [ "$QUIET" -eq 1 ] || echo "$@"; }
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+. /usr/local/lib/hdmi-csi-common.sh
+
+find_bridge || die "tc358743 not found. Check the ribbon cable seating and orientation."
+log "bridge:  $SUBDEV ($CAPTURE_KIND)"
+
+# --- load EDID if the bridge doesn't have one yet ---
+if ! v4l2-ctl -d "$SUBDEV" --get-edid >/dev/null 2>&1; then
+    [ -f "$EDID_FILE" ] || die "EDID file $EDID_FILE missing"
+    log "loading EDID..."
+    v4l2-ctl -d "$SUBDEV" --set-edid pad=0,file="$EDID_FILE" >/dev/null 2>&1 \
+        || die "failed to set EDID"
+    sleep 3   # let the source re-read the EDID and lock
+fi
+
+# --- detect the incoming signal ---
+bridge_signal || die "no HDMI signal detected. Is the source powered and outputting?"
+W=$SIG_W; H=$SIG_H; FPS=$SIG_FPS
+log "signal:  ${W}x${H} @ ${FPS:-?} fps"
+
+mode_is_safe "$W" "$FPS" \
+    || die "${W}x${H}@${FPS} exceeds the 2-lane CSI budget. Cap the source at 1080p30 or lower."
+
+v4l2-ctl -d "$SUBDEV" --set-dv-bt-timings query >/dev/null 2>&1 \
+    || die "failed to apply DV timings"
+
+# --- pick the bridge output format ---
+# UYVY, not RGB: VLC has no distinct BGR24 fourcc (RGB3 and BGR3 both map to
+# RV24) while the hardware always emits B,G,R - so any 24-bit RGB format is
+# rendered with red and blue swapped. UYVY also halves bus bandwidth.
+# Note: v4l2-ctl --set-subdev-fmt is documented test-only and silently no-ops;
+# media-ctl is what actually applies a subdev format.
+if [ "$CAPTURE_KIND" = cfe ]; then
+    media-ctl -d "$MEDIA_DEV" -V "\"$ENTITY\":0 [fmt:UYVY8_1X16/${W}x${H}]" >/dev/null 2>&1
+    CODE=$(media-ctl -d "$MEDIA_DEV" --get-v4l2 "\"$ENTITY\":0" 2>/dev/null \
+            | grep -o 'fmt:[A-Z0-9_]*' | cut -d: -f2)
+else
+    v4l2-ctl -d "$SUBDEV" --set-subdev-fmt pad=0,width="$W",height="$H",code=UYVY8_1X16 \
+        >/dev/null 2>&1
+    CODE=$(v4l2-ctl -d "$SUBDEV" --get-subdev-fmt pad=0 2>/dev/null \
+            | awk '/Mediabus Code/{print $3}' | sed 's/.*_//;s/^/UYVY8_1X16/' )
+    # If the read-back is unclear, assume what we asked for; the node format
+    # below is what actually matters for unicam.
+    [ -n "$CODE" ] || CODE=UYVY8_1X16
+fi
+[ -n "$CODE" ] || die "could not read the bridge output format"
+
+case "$CODE" in
+    UYVY8_1X16)  PIXFMT=UYVY ;;
+    YUYV8_1X16)  PIXFMT=YUYV ;;
+    RGB888_1X24) PIXFMT=RGB3 ;;
+    BGR888_1X24) PIXFMT=BGR3 ;;
+    *) die "unhandled bridge format $CODE" ;;
+esac
+log "format:  $CODE -> $PIXFMT"
+
+# --- wire up the capture path ---
+if [ "$CAPTURE_KIND" = cfe ]; then
+    # rp1-cfe needs the link enabled and the format propagated along csi2.
+    # Don't pin a colorspace - it differs per code and propagates from the bridge.
+    CH0=$(media-ctl -d "$MEDIA_DEV" -e "rp1-cfe-csi2_ch0")
+    [ -n "$CH0" ] || die "capture node rp1-cfe-csi2_ch0 not found"
+    media-ctl -d "$MEDIA_DEV" -l '"csi2":4 -> "rp1-cfe-csi2_ch0":0 [1]' >/dev/null 2>&1
+    for pad in 0 4; do
+        media-ctl -d "$MEDIA_DEV" -V "\"csi2\":$pad [fmt:$CODE/${W}x${H} field:none]" \
+            >/dev/null 2>&1 || die "failed to set csi2 pad $pad format"
+    done
+    NODE="$CH0"
+else
+    NODE="$CAPTURE_NODE"
+fi
+
+v4l2-ctl -d "$NODE" --set-fmt-video=width="$W",height="$H",pixelformat="$PIXFMT" \
+    >/dev/null 2>&1 || die "failed to set the capture format on $NODE"
+
+log "capture: $NODE  (${W}x${H} $PIXFMT)"
+[ "$QUIET" -eq 1 ] && echo "$NODE"
+exit 0
